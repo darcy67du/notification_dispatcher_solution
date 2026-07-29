@@ -21,21 +21,28 @@ class SMSGatewayClient:
 class NotificationEngine:
     """Core Business Logic to be verified."""
 
-    def __init__(self, repo: WalletRepository, primary_gateway: SMSGatewayClient,
-                 backup_gateway: SMSGatewayClient = None):
+    def __init__(
+        self,
+        repo: WalletRepository,
+        primary_gateway: SMSGatewayClient,
+        backup_gateway: SMSGatewayClient = None,
+    ):
         self.repo = repo
         self.primary_gateway = primary_gateway
         self.backup_gateway = backup_gateway
 
     def dispatch(self, msg_id: str, phone: str, message: str) -> str:
+        # Validate E.164 phone number format
         if not re.match(r"^\+[1-9]\d{1,14}$", phone):
             raise ValueError("Invalid E.164 phone number format")
 
+        # Prevent duplicate sending
         existing_status = self.repo.get_status(msg_id)
         if existing_status == "SENT":
             return "ALREADY_SENT"
 
-        for attempt in range(2):
+        # Retry the primary gateway up to 2 times
+        for _ in range(2):
             try:
                 if self.primary_gateway.send_sms(phone, message):
                     self.repo.save_status(msg_id, phone, "SENT")
@@ -43,6 +50,7 @@ class NotificationEngine:
             except Exception:
                 pass
 
+        # Try the backup gateway once
         if self.backup_gateway:
             try:
                 if self.backup_gateway.send_sms(phone, message):
@@ -51,5 +59,6 @@ class NotificationEngine:
             except Exception:
                 pass
 
+        # All gateways failed
         self.repo.save_status(msg_id, phone, "FAILED")
         raise RuntimeError("All gateways failed to deliver message")

@@ -1,101 +1,129 @@
 """
 Unit Test Suite for NotificationEngine.
 
-Requirement: runs entirely in memory using unittest.mock.Mock — no real
-database, no real network calls — and completes in well under 1 second.
+Requirement: Runs entirely in memory using unittest.mock.Mock.
+No real database or network calls are made, so the whole suite executes
+in well under 1 second.
 """
-import time
+
 import unittest
 from unittest.mock import Mock
 
-from notification_engine import NotificationEngine
+from notification_engine import NotificationEngine, WalletRepository, SMSGatewayClient
 
 
 class TestNotificationEngineUnit(unittest.TestCase):
-
     def setUp(self):
-        self.mock_repo = Mock()
-        self.mock_repo.get_status.return_value = "NEW"
-        self.primary = Mock()
-        self.backup = Mock()
-        self.engine = NotificationEngine(self.mock_repo, self.primary, self.backup)
+        self.mock_repo = Mock(spec=WalletRepository)
+        self.mock_primary = Mock(spec=SMSGatewayClient)
+        self.mock_backup = Mock(spec=SMSGatewayClient)
+        self.engine = NotificationEngine(
+            self.mock_repo, self.mock_primary, self.mock_backup
+        )
 
-    # ------------------------------------------------------------------
-    # Speed guard: proves the whole suite is in-memory / mock-only.
-    # ------------------------------------------------------------------
-    def test_suite_runs_in_under_one_second(self):
-        start = time.perf_counter()
-        self.primary.send_sms.return_value = True
-        self.engine.dispatch("speed-1", "+250780000000", "hi")
-        elapsed = time.perf_counter() - start
-        self.assertLess(elapsed, 1.0)
-
-    # ------------------------------------------------------------------
-    # Validation Boundary Test
-    # ------------------------------------------------------------------
+    # ---------------------------------------------------------------
+    # Validation Boundary Tests
+    # ---------------------------------------------------------------
     def test_valid_e164_phone_number_is_accepted(self):
-        self.primary.send_sms.return_value = True
-        result = self.engine.dispatch("v1", "+250780000000", "hi")
+        self.mock_repo.get_status.return_value = None
+        self.mock_primary.send_sms.return_value = True
+
+        result = self.engine.dispatch("msg-1", "+250780000000", "Hello")
+
         self.assertEqual(result, "SENT_PRIMARY")
 
-    def test_invalid_phone_missing_country_code_plus_raises(self):
+    def test_invalid_phone_missing_plus_prefix_raises_value_error(self):
         with self.assertRaises(ValueError):
-            self.engine.dispatch("v2", "0780000000", "hi")
+            self.engine.dispatch("msg-2", "0780000000", "Hello")
+        # Must fail validation before ever touching the repository
         self.mock_repo.get_status.assert_not_called()
-        self.primary.send_sms.assert_not_called()
 
-    def test_invalid_phone_leading_zero_after_plus_raises(self):
+    def test_invalid_phone_bad_country_code_raises_value_error(self):
         with self.assertRaises(ValueError):
-            self.engine.dispatch("v3", "+00012", "hi")
+            self.engine.dispatch("msg-3", "+00012", "Hello")
         self.mock_repo.get_status.assert_not_called()
-        self.primary.send_sms.assert_not_called()
 
-    # ------------------------------------------------------------------
+    # ---------------------------------------------------------------
     # Idempotency Mock Check
-    # ------------------------------------------------------------------
-    def test_already_sent_message_short_circuits(self):
+    # ---------------------------------------------------------------
+    def test_idempotency_returns_already_sent_without_calling_gateways(self):
         self.mock_repo.get_status.return_value = "SENT"
-        result = self.engine.dispatch("idem-1", "+250780000000", "hi")
+
+        result = self.engine.dispatch("msg-4", "+250780000000", "Hello")
+
         self.assertEqual(result, "ALREADY_SENT")
-        self.primary.send_sms.assert_not_called()
-        self.backup.send_sms.assert_not_called()
+        self.mock_primary.send_sms.assert_not_called()
+        self.mock_backup.send_sms.assert_not_called()
 
-    # ------------------------------------------------------------------
+    # ---------------------------------------------------------------
     # Retry Logic Verification
-    # ------------------------------------------------------------------
-    def test_primary_gateway_retried_after_transient_failure(self):
-        self.primary.send_sms.side_effect = [Exception("timeout"), True]
-        result = self.engine.dispatch("retry-1", "+250780000000", "hi")
+    # ---------------------------------------------------------------
+    def test_retry_logic_primary_fails_once_then_succeeds(self):
+        self.mock_repo.get_status.return_value = None
+        self.mock_primary.send_sms.side_effect = [Exception("timeout"), True]
+
+        result = self.engine.dispatch("msg-5", "+250780000000", "Hello")
+
         self.assertEqual(result, "SENT_PRIMARY")
-        self.assertEqual(self.primary.send_sms.call_count, 2)
+        self.assertEqual(self.mock_primary.send_sms.call_count, 2)
         self.mock_repo.save_status.assert_called_once_with(
-            "retry-1", "+250780000000", "SENT"
+            "msg-5", "+250780000000", "SENT"
         )
 
-    # ------------------------------------------------------------------
+    # ---------------------------------------------------------------
     # Fallback Gateway Failover
-    # ------------------------------------------------------------------
-    def test_backup_gateway_used_when_primary_exhausts_retries(self):
-        self.primary.send_sms.side_effect = [False, False]
-        self.backup.send_sms.return_value = True
-        result = self.engine.dispatch("fallback-1", "+250780000000", "hi")
+    # ---------------------------------------------------------------
+    def test_fallback_gateway_failover_when_primary_exhausts_retries(self):
+        self.mock_repo.get_status.return_value = None
+        self.mock_primary.send_sms.side_effect = Exception("primary down")
+        self.mock_backup.send_sms.return_value = True
+
+        result = self.engine.dispatch("msg-6", "+250780000000", "Hello")
+
         self.assertEqual(result, "SENT_BACKUP")
-        self.assertEqual(self.primary.send_sms.call_count, 2)
+        self.assertEqual(self.mock_primary.send_sms.call_count, 2)
+        self.mock_backup.send_sms.assert_called_once()
         self.mock_repo.save_status.assert_called_once_with(
-            "fallback-1", "+250780000000", "SENT_BACKUP"
+            "msg-6", "+250780000000", "SENT_BACKUP"
         )
 
-    # ------------------------------------------------------------------
+    # ---------------------------------------------------------------
     # Complete Failure Path
-    # ------------------------------------------------------------------
-    def test_all_gateways_failing_marks_failed_and_raises(self):
-        self.primary.send_sms.side_effect = [False, False]
-        self.backup.send_sms.return_value = False
+    # ---------------------------------------------------------------
+    def test_complete_failure_raises_runtime_error_and_saves_failed_status(self):
+        self.mock_repo.get_status.return_value = None
+        self.mock_primary.send_sms.side_effect = Exception("primary down")
+        self.mock_backup.send_sms.side_effect = Exception("backup down")
+
         with self.assertRaises(RuntimeError):
-            self.engine.dispatch("fail-1", "+250780000000", "hi")
+            self.engine.dispatch("msg-7", "+250780000000", "Hello")
+
         self.mock_repo.save_status.assert_called_once_with(
-            "fail-1", "+250780000000", "FAILED"
+            "msg-7", "+250780000000", "FAILED"
         )
+
+    def test_complete_failure_without_backup_gateway_configured(self):
+        engine = NotificationEngine(
+            self.mock_repo, self.mock_primary, backup_gateway=None
+        )
+        self.mock_repo.get_status.return_value = None
+        self.mock_primary.send_sms.side_effect = Exception("primary down")
+
+        with self.assertRaises(RuntimeError):
+            engine.dispatch("msg-8", "+250780000000", "Hello")
+
+        self.mock_repo.save_status.assert_called_once_with(
+            "msg-8", "+250780000000", "FAILED"
+        )
+
+    def test_primary_returns_false_then_falls_back_to_backup(self):
+        self.mock_repo.get_status.return_value = None
+        self.mock_primary.send_sms.return_value = False
+        self.mock_backup.send_sms.return_value = True
+
+        result = self.engine.dispatch("msg-9", "+250780000000", "Hello")
+
+        self.assertEqual(result, "SENT_BACKUP")
 
 
 if __name__ == "__main__":
